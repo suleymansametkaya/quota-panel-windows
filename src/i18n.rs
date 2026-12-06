@@ -27,7 +27,7 @@ pub fn state_label(en: bool, state: ProviderState) -> &'static str {
 
 pub fn percent_remaining_label(en: bool, remaining: u8) -> String {
     if en {
-        format!("{remaining}% left")
+        format!("{remaining}% remaining")
     } else {
         format!("%{remaining} Kaldı")
     }
@@ -113,7 +113,7 @@ pub fn remaining_countdown(en: bool, resets_at: i64, now: i64) -> String {
         parts.push(if en {
             format!("{minutes} min")
         } else {
-            format!("{minutes} Dk")
+            format!("{minutes} Dakika")
         });
     }
     if en {
@@ -121,17 +121,6 @@ pub fn remaining_countdown(en: bool, resets_at: i64, now: i64) -> String {
     } else {
         format!("{} Kaldı", parts.join(" "))
     }
-}
-
-pub fn format_clock(ts: i64) -> String {
-    if ts <= 0 {
-        return "--:--".to_string();
-    }
-    let Some(utc) = DateTime::from_timestamp(ts, 0) else {
-        return "--:--".to_string();
-    };
-    let local: DateTime<Local> = Local.from_utc_datetime(&utc.naive_utc());
-    format!("{:02}:{:02}:{:02}", local.hour(), local.minute(), local.second())
 }
 
 #[cfg(test)]
@@ -145,7 +134,7 @@ mod tests {
         assert_eq!(remaining_countdown(true, now - 10, now), "Reset");
         assert_eq!(
             remaining_countdown(false, now + 2 * 3600 + 15 * 60, now),
-            "2 Saat 15 Dk Kaldı"
+            "2 Saat 15 Dakika Kaldı"
         );
         assert_eq!(
             remaining_countdown(true, now + 2 * 3600 + 15 * 60, now),

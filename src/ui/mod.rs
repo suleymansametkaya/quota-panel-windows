@@ -20,7 +20,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, UpdateWindow, MONITORINFO,
@@ -32,10 +34,12 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP,
     NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY,
@@ -189,16 +193,26 @@ pub fn run_tray_app(show: bool) {
         )
         .expect("Failed to create flyout window");
 
-        let pref = DWMWCP_ROUND;
+        let config = AppConfig::load();
+        let dark_mode = is_dark_theme();
+        set_flyout_dark_mode(flyout_hwnd, dark_mode);
         let _ = DwmSetWindowAttribute(
             flyout_hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const _ as *const _,
-            std::mem::size_of_val(&pref) as u32,
+            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+            std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            flyout_hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&DWMSBT_TRANSIENTWINDOW).cast(),
+            std::mem::size_of_val(&DWMSBT_TRANSIENTWINDOW) as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(
+            flyout_hwnd,
+            &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 },
         );
 
-        let config = AppConfig::load();
-        let dark_mode = is_dark_theme();
         let renderer = Renderer::new().expect("Direct2D initialization failed");
         let (job_tx, job_rx) = mpsc::channel::<RefreshJob>();
         let (snap_tx, snap_rx) = mpsc::channel();
@@ -362,6 +376,17 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_REPOSITION_FLYOUT => {
             if let Some(flyout) = visible_flyout() {
+                let dark_mode = is_dark_theme();
+                let changed = CTX.with(|cell| {
+                    let mut ctx = cell.borrow_mut();
+                    let Some(ctx) = ctx.as_mut() else { return false };
+                    let changed = ctx.ui.dark_mode != dark_mode;
+                    ctx.ui.dark_mode = dark_mode;
+                    changed
+                });
+                if changed {
+                    set_flyout_dark_mode(flyout, dark_mode);
+                }
                 position_and_resize_flyout();
                 let _ = InvalidateRect(Some(flyout), None, false);
             }
@@ -490,6 +515,23 @@ unsafe extern "system" fn flyout_wnd_proc(
             let cursor = LoadCursorW(None, if over_btn { IDC_HAND } else { IDC_ARROW }).unwrap_or_default();
             SetCursor(Some(cursor));
             if changed {
+                if over_btn {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    });
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let changed = CTX.with(|cell| {
+                cell.borrow_mut().as_mut().and_then(|ctx| ctx.ui.hover_index.take()).is_some()
+            });
+            if changed {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
@@ -545,17 +587,20 @@ unsafe fn handle_hit_action(action: HitAction) {
                 HitAction::OpenSettings => {
                     ctx.ui.view = ViewMode::Settings;
                     ctx.ui.scroll_y = 0.0;
+                    ctx.ui.hover_index = None;
                     ctx.ui.status_banner = None;
                     should_resize = true;
                 }
                 HitAction::OpenDiagnostics => {
                     ctx.ui.view = ViewMode::Diagnostics;
                     ctx.ui.scroll_y = 0.0;
+                    ctx.ui.hover_index = None;
                     should_resize = true;
                 }
                 HitAction::BackToMain => {
                     ctx.ui.view = ViewMode::Main;
                     ctx.ui.scroll_y = 0.0;
+                    ctx.ui.hover_index = None;
                     should_resize = true;
                 }
                 HitAction::ToggleShowCodex => {
@@ -730,14 +775,25 @@ unsafe fn toggle_flyout() {
     }
 }
 
+unsafe fn set_flyout_dark_mode(hwnd: HWND, dark_mode: bool) {
+    let dark_val = i32::from(dark_mode);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        std::ptr::from_ref(&dark_val).cast(),
+        std::mem::size_of_val(&dark_val) as u32,
+    );
+}
+
 unsafe fn show_flyout(view: Option<ViewMode>) {
+    let dark_mode = is_dark_theme();
     let windows = CTX.with(|cell| {
         let mut ctx = cell.borrow_mut();
         let ctx = ctx.as_mut()?;
         if let Some(view) = view {
             ctx.ui.view = view;
         }
-        ctx.ui.dark_mode = is_dark_theme();
+        ctx.ui.dark_mode = dark_mode;
         ctx.ui.scroll_y = 0.0;
         ctx.ui.hover_index = None;
         ctx.anchor = None;
@@ -748,6 +804,7 @@ unsafe fn show_flyout(view: Option<ViewMode>) {
         Some((ctx.host_hwnd, ctx.flyout_hwnd))
     });
     let Some((host, flyout)) = windows else { return };
+    set_flyout_dark_mode(flyout, dark_mode);
     position_and_resize_flyout();
     let _ = SetForegroundWindow(host);
     let _ = ShowWindow(flyout, SW_SHOW);
