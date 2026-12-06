@@ -197,6 +197,7 @@ fn theme(dark: bool) -> Theme {
 }
 
 struct FrameBrushes {
+    theme: Theme,
     card: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
@@ -212,7 +213,7 @@ struct FrameBrushes {
 }
 
 impl FrameBrushes {
-    unsafe fn new(rt: &ID2D1HwndRenderTarget, th: &Theme) -> windows::core::Result<Self> {
+    unsafe fn new(rt: &ID2D1HwndRenderTarget, th: Theme) -> windows::core::Result<Self> {
         let solid = |color| rt.CreateSolidColorBrush(color, None);
         Ok(Self {
             card: solid(&th.card)?,
@@ -227,12 +228,14 @@ impl FrameBrushes {
             amber: solid(&th.amber)?,
             red: solid(&th.red)?,
             tint: solid(&th.accent)?,
+            theme: th,
         })
     }
 }
 
 struct TargetResources {
     rt: ID2D1HwndRenderTarget,
+    pixel_size: D2D_SIZE_U,
     provider_icons: [ID2D1Bitmap; 3],
     green_bar: ID2D1LinearGradientBrush,
     amber_bar: ID2D1LinearGradientBrush,
@@ -240,7 +243,7 @@ struct TargetResources {
 }
 
 impl TargetResources {
-    unsafe fn new(rt: ID2D1HwndRenderTarget) -> windows::core::Result<Self> {
+    unsafe fn new(rt: ID2D1HwndRenderTarget, pixel_size: D2D_SIZE_U) -> windows::core::Result<Self> {
         let bitmap = |bytes: &[u8]| {
             rt.CreateBitmap(
                 D2D_SIZE_U { width: ICON_SIDE, height: ICON_SIDE },
@@ -262,6 +265,7 @@ impl TargetResources {
             amber_bar: gradient(&rt, rgba(253, 224, 71, 1.0), rgba(245, 158, 11, 1.0))?,
             red_bar: gradient(&rt, rgba(255, 148, 131, 1.0), rgba(244, 63, 94, 1.0))?,
             rt,
+            pixel_size,
         })
     }
 
@@ -351,11 +355,12 @@ impl Renderer {
 
     fn ensure_target(&mut self, hwnd: HWND, size: D2D_SIZE_U, dpi: f32) -> windows::core::Result<()> {
         unsafe {
-            if let Some(resources) = &self.target {
+            if let Some(resources) = &mut self.target {
                 let rt = &resources.rt;
                 rt.SetDpi(dpi, dpi);
-                if rt.GetPixelSize() != size {
+                if resources.pixel_size != size {
                     rt.Resize(&size)?;
+                    resources.pixel_size = size;
                 }
             } else {
                 let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: dpi, dpiY: dpi, ..Default::default() };
@@ -365,7 +370,7 @@ impl Renderer {
                     presentOptions: D2D1_PRESENT_OPTIONS_NONE,
                 };
                 let rt = self.d2d_factory.CreateHwndRenderTarget(&props, &hwnd_props)?;
-                self.target = Some(TargetResources::new(rt)?);
+                self.target = Some(TargetResources::new(rt, size)?);
             }
         }
         Ok(())
@@ -428,16 +433,15 @@ impl Renderer {
 
     fn draw_frame(&self, target: &TargetResources, ui: &mut UiState, width: f32) -> windows::core::Result<()> {
         let rt = &target.rt;
-        let th = theme(ui.dark_mode);
         ui.hit_regions.clear();
         unsafe {
-            let b = FrameBrushes::new(rt, &th)?;
+            let b = FrameBrushes::new(rt, theme(ui.dark_mode))?;
             let remaining = super::ring_remaining(&ui.snapshot, &ui.config);
             let sweep = remaining.unwrap_or(100);
             let gauge = ellipse(PAD + 11.0, PAD + 14.0, 22.0 * (RING_OUTER_RADIUS - RING_THICKNESS * 0.5));
             let arc = self.ring_arc(&gauge, sweep)?;
             rt.BeginDraw();
-            rt.Clear(Some(&th.bg));
+            rt.Clear(Some(&b.theme.bg));
 
             let (r, g, blue) = RING_TRACK_RGB;
             let stroke = 22.0 * RING_THICKNESS;
@@ -556,8 +560,14 @@ impl Renderer {
         } else {
             tr_en(en, "Henüz yenilenmedi", "Not refreshed yet").to_string()
         };
-        let dot = if ui.loading { &b.amber } else if ui.snapshot.updated_at > 0 { &b.green } else { &b.muted };
-        draw_dot(rt, b, PAD + 5.0, *y + 18.0, dot);
+        let (dot, color) = if ui.loading {
+            (&b.amber, b.theme.amber)
+        } else if ui.snapshot.updated_at > 0 {
+            (&b.green, b.theme.green)
+        } else {
+            (&b.muted, b.theme.muted)
+        };
+        draw_dot(rt, b, PAD + 5.0, *y + 18.0, dot, color);
         draw_text(rt, &caption, &self.fmt_small, rect(PAD + 16.0, *y + 11.0, right, *y + FOOTER_HEIGHT), &b.muted);
         *y += FOOTER_HEIGHT;
     }
@@ -574,16 +584,16 @@ impl Renderer {
         target.draw_provider_icon(&p.id, left, top);
 
         let status = state_label(en, p.state);
-        let state = match p.state {
-            ProviderState::Ok => &b.green,
-            ProviderState::Stale => &b.amber,
-            ProviderState::Error | ProviderState::CliMissing => &b.red,
-            ProviderState::Unavailable => &b.muted,
+        let (state, color) = match p.state {
+            ProviderState::Ok => (&b.green, b.theme.green),
+            ProviderState::Stale => (&b.amber, b.theme.amber),
+            ProviderState::Error | ProviderState::CliMissing => (&b.red, b.theme.red),
+            ProviderState::Unavailable => (&b.muted, b.theme.muted),
         };
         let status_width = self.text_width(status, &self.fmt_pill) + 28.0;
         let st = rect(right - status_width, top + 1.0, right, top + 21.0);
-        draw_pill(rt, st, b, state);
-        draw_dot(rt, b, st.left + 11.0, top + 11.0, state);
+        draw_pill(rt, st, b, color);
+        draw_dot(rt, b, st.left + 11.0, top + 11.0, state, color);
         draw_text(rt, status, &self.fmt_pill, rect(st.left + 19.0, st.top, st.right - 7.0, st.bottom), state);
 
         let name_x = left + 31.0;
@@ -595,7 +605,7 @@ impl Renderer {
                 .min(name_right - badge_width);
             if badge_x >= name_x + 30.0 {
                 let badge = rect(badge_x, top + 2.0, badge_x + badge_width, top + 20.0);
-                draw_pill(rt, badge, b, &b.accent);
+                draw_pill(rt, badge, b, b.theme.accent);
                 draw_text(rt, &plan, &self.fmt_pill, badge, &b.accent);
                 name_right = badge_x - 8.0;
             }
@@ -626,12 +636,11 @@ impl Renderer {
             fill_round(rt, track, 3.5, &b.track, None);
             if remaining > 0 {
                 let filled = rect(left, track.top, left + (right - left) * f32::from(remaining) / 100.0, track.bottom);
-                let mut start = bar.GetStartPoint();
-                start.X = filled.left;
-                let mut end = start;
-                end.X = filled.right;
-                bar.SetStartPoint(start);
-                bar.SetEndPoint(end);
+                let mut points = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+                points.startPoint.X = filled.left;
+                points.endPoint.X = filled.right;
+                bar.SetStartPoint(points.startPoint);
+                bar.SetEndPoint(points.endPoint);
                 fill_round(rt, filled, 3.5_f32.min((filled.right - filled.left) * 0.5), bar, None);
             }
 
@@ -662,7 +671,7 @@ impl Renderer {
         let en = ui.config.is_english();
         if let Some(banner) = &ui.status_banner {
             let bounds = rect(PAD, *y, right, *y + SETTINGS_ROW);
-            draw_pill(rt, bounds, b, &b.accent);
+            draw_pill(rt, bounds, b, b.theme.accent);
             draw_text(rt, banner, &self.fmt_small, rect(PAD + 10.0, *y + 6.0, right - 10.0, *y + 24.0), &b.text);
             *y += SETTINGS_BANNER;
         }
@@ -858,14 +867,16 @@ unsafe fn draw_card(rt: &ID2D1HwndRenderTarget, bounds: D2D_RECT_F, b: &FrameBru
     fill_round(rt, highlight, 0.5, &b.highlight, None);
 }
 
-unsafe fn draw_pill(rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, b: &FrameBrushes, ink: &ID2D1SolidColorBrush) {
-    let color = ink.GetColor();
+unsafe fn draw_pill(rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, b: &FrameBrushes, color: D2D1_COLOR_F) {
     b.tint.SetColor(&D2D1_COLOR_F { a: 0.13, ..color });
     fill_round(rt, r, (r.bottom - r.top) * 0.5, &b.tint, None);
 }
 
-unsafe fn draw_dot(rt: &ID2D1HwndRenderTarget, b: &FrameBrushes, x: f32, y: f32, ink: &ID2D1SolidColorBrush) {
-    b.tint.SetColor(&D2D1_COLOR_F { a: 0.19, ..ink.GetColor() });
+unsafe fn draw_dot(
+    rt: &ID2D1HwndRenderTarget, b: &FrameBrushes, x: f32, y: f32,
+    ink: &ID2D1SolidColorBrush, color: D2D1_COLOR_F,
+) {
+    b.tint.SetColor(&D2D1_COLOR_F { a: 0.19, ..color });
     rt.FillEllipse(&ellipse(x, y, 4.5), &b.tint);
     rt.FillEllipse(&ellipse(x, y, 2.5), ink);
 }
