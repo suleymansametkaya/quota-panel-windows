@@ -33,10 +33,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP,
     NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY,
@@ -45,18 +44,20 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageTime, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    GetForegroundWindow, GetMessageTime, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HC_ACTION, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -64,8 +65,10 @@ const WM_SNAPSHOT_READY: u32 = WM_APP + 2;
 const WM_CACHE_CHANGED: u32 = WM_APP + 3;
 const WM_DISMISS_FLYOUT: u32 = WM_APP + 4;
 const WM_REPOSITION_FLYOUT: u32 = WM_APP + 5;
+const WM_OUTSIDE_CLICK: u32 = WM_APP + 6;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
-const ACTIVATION_GRACE: Duration = Duration::from_millis(250);
+const TRAY_PAIR_MS: u32 = 80;
+const TRAY_REOPEN_GRACE: Duration = Duration::from_millis(180);
 const TRAY_ID: u32 = 1;
 const TIMER_TICK_ID: usize = 1;
 const TIMER_REFRESH_ID: usize = 2;
@@ -93,11 +96,15 @@ struct AppContext {
     latest_rx: mpsc::Receiver<(Snapshot, [u64; 2])>,
     toggle_msg: u32,
     taskbar_created_msg: u32,
-    opened_at: Option<Instant>,
+    flyout_generation: usize,
+    flyout_open: bool,
+    opening: bool,
+    closed_at: Option<Instant>,
     tray_rect: Option<RECT>,
     anchor: Option<POINT>,
     mouse_hook: Option<HHOOK>,
-    last_tray_event: Option<(u32, u32)>,
+    last_left_event: Option<(u32, u32)>,
+    last_context_event: Option<(u32, u32)>,
     cache_revisions: [u64; 2],
     alerts: LowQuotaAlerts,
 }
@@ -173,7 +180,7 @@ pub fn run_tray_app(show: bool) {
             WS_POPUP,
             0,
             0,
-            368,
+            FLYOUT_WIDTH as i32,
             300,
             Some(host_hwnd),
             None,
@@ -206,7 +213,7 @@ pub fn run_tray_app(show: bool) {
             }
         });
 
-        let icon = create_ring_icon(None, config.warning_threshold, 32);
+        let icon = create_ring_icon(None, config.warning_threshold, tray_icon_size(None));
         add_tray_icon(host_hwnd, icon, app_title(config.is_english()));
 
         let refresh_ms = (config.refresh_minutes.clamp(1, 60) * 60_000) as u32;
@@ -224,11 +231,15 @@ pub fn run_tray_app(show: bool) {
                 latest_rx: snap_rx,
                 toggle_msg,
                 taskbar_created_msg,
-                opened_at: None,
+                flyout_generation: 0,
+                flyout_open: false,
+                opening: false,
+                closed_at: None,
                 tray_rect: None,
                 anchor: None,
                 mouse_hook: None,
-                last_tray_event: None,
+                last_left_event: None,
+                last_context_event: None,
                 cache_revisions: [0; 2],
                 alerts: LowQuotaAlerts::default(),
             });
@@ -246,7 +257,7 @@ pub fn run_tray_app(show: bool) {
             DispatchMessageW(&msg);
         }
 
-        hide_flyout();
+        hide_flyout(false);
         remove_tray_icon(host_hwnd);
         CTX.with(|cell| {
             if let Some(mut ctx) = cell.borrow_mut().take() {
@@ -287,6 +298,7 @@ unsafe extern "system" fn host_wnd_proc(
         }));
         if let Some((icon, tooltip)) = icon {
             add_tray_icon(hwnd, icon, &tooltip);
+            update_tray_visuals();
         }
         return LRESULT(0);
     }
@@ -296,7 +308,14 @@ unsafe extern "system" fn host_wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             if accept_tray_event(event) {
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => toggle_flyout(),
+                    WM_LBUTTONUP | NIN_SELECT => {
+                        if visible_flyout().is_some() {
+                            hide_flyout(true);
+                        } else {
+                            show_flyout(None);
+                        }
+                    }
+                    NIN_KEYSELECT => toggle_flyout(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
                     _ => {}
                 }
@@ -311,9 +330,35 @@ unsafe extern "system" fn host_wnd_proc(
             apply_cache_changes(wparam.0);
             LRESULT(0)
         }
-        WM_DISMISS_FLYOUT => {
-            hide_flyout();
+        WM_DISMISS_FLYOUT | WM_OUTSIDE_CLICK => {
+            let windows = CTX.with(|cell| {
+                let ctx = cell.borrow();
+                let ctx = ctx.as_ref()?;
+                (ctx.flyout_open && ctx.flyout_generation == wparam.0)
+                    .then_some((ctx.host_hwnd, ctx.flyout_hwnd))
+            });
+            if let Some((host, flyout)) = windows {
+                let dismiss = if msg == WM_OUTSIDE_CLICK {
+                    let point = POINT {
+                        x: (lparam.0 as i16) as i32,
+                        y: ((lparam.0 >> 16) as i16) as i32,
+                    };
+                    // The overflow popup can move the icon since the cached rect was read.
+                    !tray_icon_rect(host).is_some_and(|rect| contains_point(rect, point))
+                } else {
+                    // Focus may have returned while this deactivation was queued.
+                    GetForegroundWindow() != flyout && !cursor_in_tray(tray_icon_rect(host))
+                };
+                if dismiss {
+                    hide_flyout(false);
+                }
+            }
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            update_tray_visuals();
+            let _ = PostMessageW(Some(hwnd), WM_REPOSITION_FLYOUT, WPARAM(0), LPARAM(0));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_REPOSITION_FLYOUT => {
             if let Some(flyout) = visible_flyout() {
@@ -394,20 +439,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let dismiss = CTX.with(|cell| {
                     let ctx = cell.try_borrow().ok()?;
                     let ctx = ctx.as_ref()?;
-                    let opened_at = ctx.opened_at?;
-                    if opened_at.elapsed() < ACTIVATION_GRACE {
+                    if !ctx.flyout_open || ctx.opening {
                         return None;
                     }
-                    let mut cursor = POINT::default();
-                    if ctx.tray_rect.is_some_and(|rect| {
-                        GetCursorPos(&mut cursor).is_ok() && contains_point(rect, cursor)
-                    }) {
+                    if cursor_in_tray(ctx.tray_rect) {
                         return None; // The tray callback will handle the click.
                     }
-                    Some(ctx.host_hwnd)
+                    Some((ctx.host_hwnd, ctx.flyout_generation))
                 });
-                if let Some(host) = dismiss {
-                    let _ = PostMessageW(Some(host), WM_DISMISS_FLYOUT, WPARAM(0), LPARAM(0));
+                if let Some((host, generation)) = dismiss {
+                    let _ = PostMessageW(Some(host), WM_DISMISS_FLYOUT, WPARAM(generation), LPARAM(0));
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -422,7 +463,7 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_KEYDOWN => {
             if wparam.0 == 0x1B {
                 // VK_ESCAPE
-                hide_flyout();
+                hide_flyout(false);
             }
             LRESULT(0)
         }
@@ -556,7 +597,10 @@ unsafe fn handle_hit_action(action: HitAction) {
                             ctx.ui.config.start_with_windows = next;
                             let _ = ctx.ui.config.save();
                         }
-                        Err(e) => ctx.ui.status_banner = Some(e),
+                        Err(e) => {
+                            ctx.ui.status_banner = Some(e);
+                            should_resize = true;
+                        }
                     }
                 }
                 HitAction::CycleRingProvider => {
@@ -630,37 +674,46 @@ unsafe fn accept_tray_event(event: u32) -> bool {
     CTX.with(|cell| {
         let Ok(mut ctx) = cell.try_borrow_mut() else { return false };
         let Some(ctx) = ctx.as_mut() else { return false };
-        if matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
-            ctx.last_tray_event = None;
-            return false;
-        }
-        let group = match event {
-            WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => 1,
-            WM_RBUTTONUP | WM_CONTEXTMENU => 2,
-            NIN_KEYSELECT => return true,
-            _ => return false,
-        };
-        if let Some((last, when)) = ctx.last_tray_event {
-            let elapsed = time.wrapping_sub(when);
-            let same_group = match group {
-                1 => matches!(last, WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT),
-                _ => matches!(last, WM_RBUTTONUP | WM_CONTEXTMENU),
-            };
-            if same_group && (last == WM_LBUTTONDBLCLK || event == WM_LBUTTONDBLCLK)
-                && elapsed <= GetDoubleClickTime()
-            {
-                if event == WM_LBUTTONDBLCLK {
-                    ctx.last_tray_event = Some((event, time));
+        match event {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                // Explorer reports a double-click in place of its second button-down.
+                ctx.last_left_event = None;
+                ctx.closed_at = None;
+                false
+            }
+            WM_LBUTTONUP | NIN_SELECT => {
+                if let Some((_, when)) = ctx.last_left_event.filter(|(last, _)| *last != event) {
+                    let paired = time.wrapping_sub(when) <= TRAY_PAIR_MS;
+                    // A fresh press clears the pending pair, even during the reopen grace.
+                    let delayed_close_pair = !paired
+                        && ctx.closed_at.is_some_and(|closed| closed.elapsed() < TRAY_REOPEN_GRACE)
+                        && cursor_in_tray(ctx.tray_rect);
+                    if paired || delayed_close_pair {
+                        ctx.last_left_event = None;
+                        return false;
+                    }
                 }
-                return false;
+                ctx.last_left_event = Some((event, time));
+                true
             }
-            // The shell can deliver a semantic notification and a mouse-up for one click.
-            if same_group && last != event && elapsed <= 100 {
-                return false;
+            WM_RBUTTONDOWN => {
+                ctx.last_context_event = None;
+                false
             }
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
+                // A single right click may produce both notifications.
+                if ctx.last_context_event.is_some_and(|(last, when)| {
+                    last != event && time.wrapping_sub(when) <= TRAY_PAIR_MS
+                }) {
+                    ctx.last_context_event = None;
+                    return false;
+                }
+                ctx.last_context_event = Some((event, time));
+                true
+            }
+            NIN_KEYSELECT => true,
+            _ => false,
         }
-        ctx.last_tray_event = Some((event, time));
-        true
     })
 }
 
@@ -671,14 +724,14 @@ unsafe fn visible_flyout() -> Option<HWND> {
 
 unsafe fn toggle_flyout() {
     if visible_flyout().is_some() {
-        hide_flyout();
+        hide_flyout(false);
     } else {
         show_flyout(None);
     }
 }
 
 unsafe fn show_flyout(view: Option<ViewMode>) {
-    let flyout = CTX.with(|cell| {
+    let windows = CTX.with(|cell| {
         let mut ctx = cell.borrow_mut();
         let ctx = ctx.as_mut()?;
         if let Some(view) = view {
@@ -688,16 +741,25 @@ unsafe fn show_flyout(view: Option<ViewMode>) {
         ctx.ui.scroll_y = 0.0;
         ctx.ui.hover_index = None;
         ctx.anchor = None;
-        ctx.opened_at = Some(Instant::now());
-        Some(ctx.flyout_hwnd)
+        ctx.flyout_generation = ctx.flyout_generation.wrapping_add(1);
+        ctx.flyout_open = true;
+        ctx.opening = true;
+        ctx.closed_at = None;
+        Some((ctx.host_hwnd, ctx.flyout_hwnd))
     });
-    let Some(flyout) = flyout else { return };
+    let Some((host, flyout)) = windows else { return };
     position_and_resize_flyout();
+    let _ = SetForegroundWindow(host);
     let _ = ShowWindow(flyout, SW_SHOW);
     let _ = SetWindowPos(flyout, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     let _ = SetForegroundWindow(flyout);
     let _ = InvalidateRect(Some(flyout), None, false);
     let _ = UpdateWindow(flyout);
+    CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            ctx.opening = false;
+        }
+    });
 
     // An outside click can leave the foreground window unchanged, especially at startup.
     if CTX.with(|cell| cell.borrow().as_ref().is_some_and(|ctx| ctx.mouse_hook.is_none())) {
@@ -712,11 +774,18 @@ unsafe fn show_flyout(view: Option<ViewMode>) {
     }
 }
 
-unsafe fn hide_flyout() {
+unsafe fn hide_flyout(from_tray_click: bool) {
     let state = CTX.with(|cell| {
         let mut ctx = cell.borrow_mut();
         let ctx = ctx.as_mut()?;
-        ctx.opened_at.take()?;
+        if !ctx.flyout_open {
+            return None;
+        }
+        ctx.flyout_open = false;
+        ctx.closed_at = Some(Instant::now());
+        if !from_tray_click {
+            ctx.last_left_event = None;
+        }
         Some((ctx.flyout_hwnd, ctx.mouse_hook.take()))
     });
     if let Some((flyout, hook)) = state {
@@ -734,15 +803,18 @@ unsafe extern "system" fn outside_click_hook(code: i32, event: WPARAM, data: LPA
             let ctx = cell.try_borrow().ok()?;
             let ctx = ctx.as_ref()?;
             let mut bounds = RECT::default();
-            if (GetWindowRect(ctx.flyout_hwnd, &mut bounds).is_ok() && contains_point(bounds, point))
+            // Explorer's callback owns the toggle when the press lands on the tray icon.
+            if !ctx.flyout_open
                 || ctx.tray_rect.is_some_and(|rect| contains_point(rect, point))
+                || (GetWindowRect(ctx.flyout_hwnd, &mut bounds).is_ok() && contains_point(bounds, point))
             {
                 return None;
             }
-            Some(ctx.host_hwnd)
+            Some((ctx.host_hwnd, ctx.flyout_generation))
         });
-        if let Some(host) = outside {
-            let _ = PostMessageW(Some(host), WM_DISMISS_FLYOUT, WPARAM(0), LPARAM(0));
+        if let Some((host, generation)) = outside {
+            let coords = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
+            let _ = PostMessageW(Some(host), WM_OUTSIDE_CLICK, WPARAM(generation), LPARAM(coords as isize));
         }
     }
     CallNextHookEx(None, code, event, data)
@@ -752,6 +824,13 @@ fn contains_point(rect: RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
+unsafe fn cursor_in_tray(rect: Option<RECT>) -> bool {
+    rect.is_some_and(|rect| {
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).is_ok() && contains_point(rect, cursor)
+    })
+}
+
 unsafe fn tray_icon_rect(host: HWND) -> Option<RECT> {
     Shell_NotifyIconGetRect(&NOTIFYICONIDENTIFIER {
         cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -759,6 +838,25 @@ unsafe fn tray_icon_rect(host: HWND) -> Option<RECT> {
         uID: TRAY_ID,
         ..Default::default()
     }).ok().filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
+}
+
+unsafe fn tray_icon_size(tray: Option<RECT>) -> u32 {
+    let dpi = tray.and_then(|rect| {
+        let monitor = MonitorFromPoint(
+            POINT { x: rect.left, y: rect.top },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let (mut x, mut y) = (0, 0);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+        (x > 0).then_some(x)
+    }).or_else(|| {
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+        let dpi = GetDpiForWindow(taskbar);
+        (dpi > 0).then_some(dpi)
+    });
+    dpi.map(|dpi| GetSystemMetricsForDpi(SM_CXSMICON, dpi))
+        .filter(|size| *size > 0)
+        .map_or(32, |size| size as u32)
 }
 
 unsafe fn position_and_resize_flyout() {
@@ -915,24 +1013,37 @@ unsafe fn snapshot_changed() {
 }
 
 unsafe fn update_tray_visuals() {
+    let Some(host) = CTX.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.host_hwnd)) else { return };
+    let tray = tray_icon_rect(host);
+    let size = tray_icon_size(tray);
     let update = CTX.with(|cell| {
         let mut ctx = cell.borrow_mut();
         let ctx = ctx.as_mut()?;
-        let mut providers = ctx.ui.snapshot.providers.iter().filter(|p| {
-            provider_enabled(&ctx.ui.config, &p.id) && !p.windows.is_empty()
-        });
-        let ring = providers.clone().find(|p| p.id == ctx.ui.config.ring_provider).or_else(|| providers.next());
-        let remaining = ring.and_then(|p| p.windows.first()).map(|w| 100u8.saturating_sub(w.used_percent));
-        let icon = create_ring_icon(remaining, ctx.ui.config.warning_threshold, 32);
+        ctx.tray_rect = tray.or(ctx.tray_rect);
+        let remaining = ring_remaining(&ctx.ui.snapshot, &ctx.ui.config);
+        let icon = create_ring_icon(remaining, ctx.ui.config.warning_threshold, size);
         let old = icon.and_then(|icon| ctx.current_hicon.replace(icon));
-        Some((ctx.host_hwnd, ctx.current_hicon, old, build_tooltip(&ctx.ui.snapshot, &ctx.ui.config)))
+        Some((ctx.current_hicon, old, build_tooltip(&ctx.ui.snapshot, &ctx.ui.config)))
     });
-    if let Some((host, icon, old, tip)) = update {
+    if let Some((icon, old, tip)) = update {
         modify_tray_icon(host, icon, &tip);
         if let Some(old) = old {
             let _ = DestroyIcon(old);
         }
     }
+}
+
+fn ring_remaining(snapshot: &Snapshot, config: &AppConfig) -> Option<u8> {
+    let mut providers = snapshot.providers.iter().filter(|provider| {
+        provider_enabled(config, &provider.id) && !provider.windows.is_empty()
+    });
+    providers
+        .clone()
+        .find(|provider| provider.id == config.ring_provider)
+        .or_else(|| providers.next())?
+        .windows
+        .first()
+        .map(|window| 100u8.saturating_sub(window.used_percent))
 }
 
 unsafe fn check_low_quota_alerts() {
