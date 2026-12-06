@@ -115,9 +115,25 @@ pub fn fetch(en: bool, force_refresh: bool) -> ProviderSnapshot {
         }
     }
 
+    snapshot_from_cache(en, cached, bin_str, last_latency, last_error)
+}
+
+pub fn fetch_cached(en: bool) -> ProviderSnapshot {
+    let cached = read_limited_json(&data_dir().join("antigravity.json")).ok();
+    let binary_path = discover_binary().map(|p| p.display().to_string());
+    snapshot_from_cache(en, cached, binary_path, None, None)
+}
+
+fn snapshot_from_cache(
+    en: bool,
+    cached: Option<AntigravityCache>,
+    bin_str: Option<String>,
+    last_latency: Option<u64>,
+    last_error: Option<String>,
+) -> ProviderSnapshot {
     if let Some(c) = cached {
         if !c.windows.is_empty() {
-            let age = cache_age_seconds(Some(c.updated_at), now).unwrap_or(ANTIGRAVITY_FRESH_SECS);
+            let age = cache_age_seconds(Some(c.updated_at), now_epoch()).unwrap_or(ANTIGRAVITY_FRESH_SECS);
             let is_fresh = age < ANTIGRAVITY_FRESH_SECS && last_error.is_none();
             return ProviderSnapshot {
                 id: "antigravity".to_string(),
@@ -144,7 +160,7 @@ pub fn fetch(en: bool, force_refresh: bool) -> ProviderSnapshot {
         }
     }
 
-    let state = if binary.is_none() {
+    let state = if bin_str.is_none() {
         ProviderState::CliMissing
     } else if last_error.is_some() {
         ProviderState::Error

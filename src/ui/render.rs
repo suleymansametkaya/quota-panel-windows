@@ -7,8 +7,8 @@ use crate::i18n::{
 };
 use crate::model::{now_epoch, ProviderSnapshot, ProviderState, Snapshot};
 use windows::core::w;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -21,9 +21,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
 };
-use windows::Win32::Graphics::Gdi::BeginPaint;
-use windows::Win32::Graphics::Gdi::EndPaint;
-use windows::Win32::Graphics::Gdi::PAINTSTRUCT;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 pub const FLYOUT_WIDTH: f32 = 368.0;
 pub const MAX_FLYOUT_HEIGHT: f32 = 540.0;
@@ -47,6 +46,7 @@ pub enum HitAction {
     ToggleHideUnavailable,
     ToggleShowResetTime,
     ToggleShowCredits,
+    ToggleLowQuotaAlerts,
     ToggleStartup,
     CycleRingProvider,
     CycleRefreshInterval,
@@ -70,6 +70,7 @@ pub struct UiState {
     pub dark_mode: bool,
     pub scroll_y: f32,
     pub content_height: f32,
+    pub viewport_height: f32,
     pub hover_index: Option<usize>,
     pub hit_regions: Vec<HitRegion>,
     pub status_banner: Option<String>,
@@ -86,6 +87,7 @@ impl UiState {
             dark_mode,
             scroll_y: 0.0,
             content_height: 300.0,
+            viewport_height: 300.0,
             hover_index: None,
             hit_regions: Vec::new(),
             status_banner: None,
@@ -153,8 +155,7 @@ fn theme(dark: bool) -> Theme {
 }
 
 pub struct Renderer {
-    _d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    d2d_factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     fmt_title: IDWriteTextFormat,
     fmt_bold: IDWriteTextFormat,
@@ -183,8 +184,7 @@ impl Renderer {
                 make_format(&dwrite_factory, 10.5, DWRITE_FONT_WEIGHT_NORMAL, true)?;
 
             Ok(Self {
-                _d2d_factory: d2d_factory,
-                _dwrite_factory: dwrite_factory,
+                d2d_factory,
                 target: None,
                 fmt_title,
                 fmt_bold,
@@ -196,15 +196,14 @@ impl Renderer {
         }
     }
 
-    pub fn ensure_target(&mut self, hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<(), String> {
-        let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-            width: width_px.max(1),
-            height: height_px.max(1),
-        };
+    fn ensure_target(&mut self, hwnd: HWND, size: D2D_SIZE_U, dpi: f32) -> windows::core::Result<()> {
         if let Some(ref rt) = self.target {
             unsafe {
                 rt.SetDpi(dpi, dpi);
-                let _ = rt.Resize(&size);
+                let current = rt.GetPixelSize();
+                if current.width != size.width || current.height != size.height {
+                    rt.Resize(&size)?;
+                }
             }
             return Ok(());
         }
@@ -219,26 +218,9 @@ impl Renderer {
                 pixelSize: size,
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = self
-                ._d2d_factory
-                .CreateHwndRenderTarget(&props, &hwnd_props)
-                .map_err(|e| format!("CreateHwndRenderTarget failed: {e}"))?;
-            self.target = Some(rt);
+            self.target = Some(self.d2d_factory.CreateHwndRenderTarget(&props, &hwnd_props)?);
         }
         Ok(())
-    }
-
-    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
-        if let Some(ref rt) = self.target {
-            let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                width: width_px.max(1),
-                height: height_px.max(1),
-            };
-            unsafe {
-                rt.SetDpi(dpi, dpi);
-                let _ = rt.Resize(&size);
-            }
-        }
     }
 
     /// Computes desired DIP height for the current view and updates `ui.content_height`.
@@ -278,7 +260,7 @@ impl Renderer {
                 if ui.status_banner.is_some() {
                     h += 34.0;
                 }
-                h += 11.0 * 32.0 + 8.0 + 34.0 + pad;
+                h += 12.0 * 32.0 + 8.0 + 34.0 + pad;
             }
             ViewMode::Diagnostics => {
                 h += 3.0 * 78.0 + 52.0 + pad;
@@ -293,26 +275,39 @@ impl Renderer {
         let mut ps = PAINTSTRUCT::default();
         unsafe {
             BeginPaint(hwnd, &mut ps);
-        }
-        let mut rc = windows::Win32::Foundation::RECT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-        }
-        let w_px = (rc.right - rc.left).max(1) as u32;
-        let h_px = (rc.bottom - rc.top).max(1) as u32;
-        if self.ensure_target(hwnd, w_px, h_px, dpi).is_err() {
-            unsafe {
-                let _ = EndPaint(hwnd, &ps);
-            }
-            return;
-        }
-        let Some(rt) = self.target.clone() else {
-            unsafe {
-                let _ = EndPaint(hwnd, &ps);
-            }
-            return;
-        };
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() && rc.right > 0 && rc.bottom > 0 {
+                let size = D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 };
+                let width = size.width as f32 * 96.0 / dpi;
+                ui.viewport_height = size.height as f32 * 96.0 / dpi;
+                ui.scroll_y = ui.scroll_y.min((ui.content_height - ui.viewport_height).max(0.0));
 
+                // Retry the first frame immediately if Direct2D loses its device.
+                for _ in 0..2 {
+                    let result = self.ensure_target(hwnd, size, dpi).and_then(|()| {
+                        self.draw_frame(self.target.as_ref().unwrap(), ui, width)
+                    });
+                    if result.is_ok() {
+                        break;
+                    }
+                    self.target = None;
+                    ui.hit_regions.clear();
+                    if !result.is_err_and(|err| err.code() == D2DERR_RECREATE_TARGET) {
+                        break;
+                    }
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn draw_frame(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        ui: &mut UiState,
+        width: f32,
+    ) -> windows::core::Result<()> {
+        let rt = target.clone();
         let th = theme(ui.dark_mode);
         let en = ui.config.is_english();
         ui.hit_regions.clear();
@@ -359,7 +354,7 @@ impl Renderer {
                 brush_gray,
             ) {
                 let pad = 14.0f32;
-                let inner_w = FLYOUT_WIDTH - pad * 2.0;
+                let inner_w = (width - pad * 2.0).max(0.0);
 
                 // Header (fixed at top, not scrolled)
                 let title_str = match ui.view {
@@ -371,7 +366,7 @@ impl Renderer {
                     &rt,
                     title_str,
                     &self.fmt_title,
-                    rect(pad, pad, FLYOUT_WIDTH - 120.0, pad + 26.0),
+                    rect(pad, pad, width - 120.0, pad + 26.0),
                     &b_text,
                 );
 
@@ -379,7 +374,7 @@ impl Renderer {
                     ViewMode::Main => {
                         let btn_size = 26.0;
                         let y_btn = pad;
-                        let r_set = rect(FLYOUT_WIDTH - pad - btn_size, y_btn, FLYOUT_WIDTH - pad, y_btn + btn_size);
+                        let r_set = rect(width - pad - btn_size, y_btn, width - pad, y_btn + btn_size);
                         let r_diag = rect(r_set.left - btn_size - 6.0, y_btn, r_set.left - 6.0, y_btn + btn_size);
                         let r_ref = rect(r_diag.left - btn_size - 6.0, y_btn, r_diag.left - 6.0, y_btn + btn_size);
 
@@ -394,7 +389,7 @@ impl Renderer {
                     }
                     ViewMode::Settings | ViewMode::Diagnostics => {
                         let btn_w = 66.0;
-                        let r_back = rect(FLYOUT_WIDTH - pad - btn_w, pad, FLYOUT_WIDTH - pad, pad + 26.0);
+                        let r_back = rect(width - pad - btn_w, pad, width - pad, pad + 26.0);
                         draw_icon_btn(&rt, &self.fmt_body, r_back, tr_en(en, "← Geri", "← Back"), &b_card, &b_hover, &b_border, &b_text, ui.hover_index == Some(ui.hit_regions.len()));
                         ui.hit_regions.push(HitRegion { rect: r_back, action: HitAction::BackToMain });
                     }
@@ -402,9 +397,10 @@ impl Renderer {
 
                 // Clip scrollable body below header
                 let body_top = pad + 34.0;
-                let win_h_dip = (h_px as f32) * 96.0 / dpi;
+                let first_body_hit = ui.hit_regions.len();
+                let win_h_dip = ui.viewport_height;
                 rt.PushAxisAlignedClip(
-                    &rect(0.0, body_top, FLYOUT_WIDTH, win_h_dip),
+                    &rect(0.0, body_top, width, win_h_dip),
                     windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
 
@@ -542,13 +538,14 @@ impl Renderer {
                             y += 34.0;
                         }
 
-                        let toggles: [(&str, bool, HitAction); 7] = [
+                        let toggles = [
                             ("Codex", ui.config.show_codex, HitAction::ToggleShowCodex),
                             ("Claude Code", ui.config.show_claude, HitAction::ToggleShowClaude),
                             ("Antigravity", ui.config.show_antigravity, HitAction::ToggleShowAntigravity),
                             (tr_en(en, "Verisiz servisleri gizle", "Hide unavailable services"), ui.config.hide_unavailable, HitAction::ToggleHideUnavailable),
                             (tr_en(en, "Yenilenme zamanını göster", "Show reset time"), ui.config.show_reset_time, HitAction::ToggleShowResetTime),
                             (tr_en(en, "Codex haklarını göster", "Show Codex credits"), ui.config.show_credits, HitAction::ToggleShowCredits),
+                            (tr_en(en, "Uyarı bildirimleri", "Low-quota alerts"), ui.config.notify_on_low_quota, HitAction::ToggleLowQuotaAlerts),
                             (tr_en(en, "Windows ile başlat", "Start with Windows"), ui.config.start_with_windows, HitAction::ToggleStartup),
                         ];
 
@@ -618,13 +615,13 @@ impl Renderer {
                 }
 
                 rt.PopAxisAlignedClip();
+                for hit in &mut ui.hit_regions[first_body_hit..] {
+                    hit.rect.top = hit.rect.top.max(body_top);
+                    hit.rect.bottom = hit.rect.bottom.min(win_h_dip);
+                }
             }
 
-            let _ = rt.EndDraw(None, None);
-        }
-
-        unsafe {
-            let _ = EndPaint(hwnd, &ps);
+            rt.EndDraw(None, None)
         }
     }
 }
