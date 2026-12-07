@@ -4,10 +4,10 @@ pub mod render;
 mod cache_watch;
 mod low_quota;
 
-use crate::config::{set_startup_enabled, AppConfig};
+use crate::config::{set_startup_enabled, sync_startup_command_if_enabled, AppConfig};
 use crate::i18n::{app_title, percent_remaining_label, tr_en, window_label};
 use crate::model::{now_epoch, ProviderSnapshot, Snapshot};
-use crate::providers::{antigravity, claude, collect_snapshot, is_user_idle};
+use crate::providers::{antigravity, claude, collect_snapshot, is_user_idle, load_cached_snapshot};
 use crate::tray_icon::create_ring_icon;
 use cache_watch::CacheWatcher;
 use low_quota::LowQuotaAlerts;
@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
@@ -76,6 +76,9 @@ const TRAY_REOPEN_GRACE: Duration = Duration::from_millis(180);
 const TRAY_ID: u32 = 1;
 const TIMER_TICK_ID: usize = 1;
 const TIMER_REFRESH_ID: usize = 2;
+const TIMER_STARTUP_REFRESH_ID: usize = 3;
+const STARTUP_REFRESH_MS: u32 = 60_000;
+const MANUAL_LAUNCH_REFRESH_MS: u32 = 1_500;
 
 const MENU_TOGGLE: usize = 1001;
 const MENU_REFRESH: usize = 1002;
@@ -94,10 +97,11 @@ struct AppContext {
     host_hwnd: HWND,
     flyout_hwnd: HWND,
     ui: UiState,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     current_hicon: Option<HICON>,
     worker_tx: mpsc::Sender<RefreshJob>,
     latest_rx: mpsc::Receiver<(Snapshot, [u64; 2])>,
+    initial_refresh_pending: bool,
     toggle_msg: u32,
     taskbar_created_msg: u32,
     flyout_generation: usize,
@@ -117,7 +121,7 @@ thread_local! {
     static CTX: RefCell<Option<AppContext>> = const { RefCell::new(None) };
 }
 
-pub fn run_tray_app(show: bool) {
+pub fn run_tray_app(show: bool, startup: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
@@ -127,14 +131,21 @@ pub fn run_tray_app(show: bool) {
         // Single-instance check
         let mutex = CreateMutexW(None, true, w!("Local\\StarkQuotaPanelSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing) = FindWindowW(w!("StarkQuotaPanelHost"), PCWSTR::null()) {
-                if !existing.is_invalid() {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(existing, Some(&mut pid));
-                    if pid != 0 {
-                        let _ = AllowSetForegroundWindow(pid);
+            if !startup {
+                if let Ok(existing) = FindWindowW(w!("StarkQuotaPanelHost"), PCWSTR::null()) {
+                    if !existing.is_invalid() {
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(existing, Some(&mut pid));
+                        if pid != 0 {
+                            let _ = AllowSetForegroundWindow(pid);
+                        }
+                        let _ = PostMessageW(
+                            Some(existing),
+                            toggle_msg,
+                            WPARAM(show as usize),
+                            LPARAM(0),
+                        );
                     }
-                    let _ = PostMessageW(Some(existing), toggle_msg, WPARAM(show as usize), LPARAM(0));
                 }
             }
             if let Ok(m) = mutex {
@@ -194,10 +205,11 @@ pub fn run_tray_app(show: bool) {
         .expect("Failed to create flyout window");
 
         let config = AppConfig::load();
-        let dark_mode = is_dark_theme();
-        apply_flyout_backdrop(flyout_hwnd, dark_mode);
+        if config.start_with_windows {
+            sync_startup_command_if_enabled();
+        }
+        let snapshot = load_cached_snapshot(&config);
 
-        let renderer = Renderer::new().expect("Direct2D initialization failed");
         let (job_tx, job_rx) = mpsc::channel::<RefreshJob>();
         let (snap_tx, snap_rx) = mpsc::channel();
 
@@ -211,22 +223,22 @@ pub fn run_tray_app(show: bool) {
             }
         });
 
-        let icon = create_ring_icon(None, config.warning_threshold, tray_icon_size(None));
-        add_tray_icon(host_hwnd, icon, app_title(config.is_english()));
+        let remaining = ring_remaining(&snapshot, &config);
+        let icon = create_ring_icon(remaining, config.warning_threshold, tray_icon_size(None));
+        add_tray_icon(host_hwnd, icon, &build_tooltip(&snapshot, &config));
 
-        let refresh_ms = (config.refresh_minutes.clamp(1, 60) * 60_000) as u32;
         SetTimer(Some(host_hwnd), TIMER_TICK_ID, 60_000, None);
-        SetTimer(Some(host_hwnd), TIMER_REFRESH_ID, refresh_ms, None);
 
         CTX.with(|cell| {
             *cell.borrow_mut() = Some(AppContext {
                 host_hwnd,
                 flyout_hwnd,
-                ui: UiState::new(config, dark_mode),
-                renderer,
+                ui: UiState::new(config, snapshot),
+                renderer: None,
                 current_hicon: icon,
                 worker_tx: job_tx,
                 latest_rx: snap_rx,
+                initial_refresh_pending: true,
                 toggle_msg,
                 taskbar_created_msg,
                 flyout_generation: 0,
@@ -244,9 +256,15 @@ pub fn run_tray_app(show: bool) {
         });
 
         let _watcher = CacheWatcher::start(host_hwnd, WM_CACHE_CHANGED);
-        trigger_refresh(false);
         if show {
             show_flyout(Some(ViewMode::Main));
+        } else {
+            let delay = if startup {
+                STARTUP_REFRESH_MS
+            } else {
+                MANUAL_LAUNCH_REFRESH_MS
+            };
+            SetTimer(Some(host_hwnd), TIMER_STARTUP_REFRESH_ID, delay, None);
         }
 
         let mut msg = MSG::default();
@@ -376,10 +394,10 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Some(flyout) = visible_flyout() {
                     let _ = InvalidateRect(Some(flyout), None, false);
                 }
-            } else if wparam.0 == TIMER_REFRESH_ID {
-                if !is_user_idle(600) {
-                    trigger_refresh(false);
-                }
+            } else if wparam.0 == TIMER_STARTUP_REFRESH_ID {
+                refresh_if_initial_pending();
+            } else if wparam.0 == TIMER_REFRESH_ID && !is_user_idle(600) {
+                trigger_refresh(false);
             }
             LRESULT(0)
         }
@@ -411,6 +429,7 @@ unsafe extern "system" fn host_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_TICK_ID);
             let _ = KillTimer(Some(hwnd), TIMER_REFRESH_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_STARTUP_REFRESH_ID);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -428,12 +447,21 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_PAINT => {
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let painted = CTX.with(|cell| {
-                if let Some(ctx) = cell.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
-                    ctx.ui.working_set_mb = current_working_set_mb();
-                    ctx.renderer.paint(hwnd, &mut ctx.ui, dpi);
-                    return true;
+                let Ok(mut ctx) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(ctx) = ctx.as_mut().filter(|ctx| ctx.flyout_open) else {
+                    return false;
+                };
+                if ctx.renderer.is_none() {
+                    ctx.renderer = Renderer::new().ok();
                 }
-                false
+                let Some(renderer) = ctx.renderer.as_mut() else {
+                    return false;
+                };
+                ctx.ui.working_set_mb = current_working_set_mb();
+                renderer.paint(hwnd, &mut ctx.ui, dpi);
+                true
             });
             if painted { LRESULT(0) } else { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -755,6 +783,13 @@ unsafe fn toggle_flyout() {
 }
 
 unsafe fn apply_flyout_backdrop(hwnd: HWND, dark_mode: bool) {
+    // Hiding the popup can discard Acrylic without clearing its DWM attribute.
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        std::ptr::from_ref(&DWMSBT_NONE).cast(),
+        std::mem::size_of_val(&DWMSBT_NONE) as u32,
+    );
     let dark_val = i32::from(dark_mode);
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -825,6 +860,7 @@ unsafe fn show_flyout(view: Option<ViewMode>) {
     let _ = ShowWindow(flyout, SW_SHOW);
     let _ = SetForegroundWindow(flyout);
     refresh_visible_flyout_backdrop(flyout, dark_mode);
+    refresh_if_initial_pending();
     CTX.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().as_mut() {
             ctx.opening = false;
@@ -975,15 +1011,28 @@ unsafe fn position_and_resize_flyout() {
     let _ = SetWindowPos(flyout, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
 }
 
+unsafe fn refresh_if_initial_pending() {
+    if CTX.with(|cell| cell.borrow().as_ref().is_some_and(|ctx| ctx.initial_refresh_pending)) {
+        trigger_refresh(false);
+    }
+}
+
 unsafe fn trigger_refresh(force: bool) {
     CTX.with(|cell| {
         if let Some(ref mut ctx) = *cell.borrow_mut() {
-            ctx.ui.loading = true;
-            let _ = ctx.worker_tx.send(RefreshJob {
-                config: ctx.ui.config.clone(),
-                force,
-                cache_revisions: ctx.cache_revisions,
-            });
+            if std::mem::take(&mut ctx.initial_refresh_pending) {
+                let _ = KillTimer(Some(ctx.host_hwnd), TIMER_STARTUP_REFRESH_ID);
+                let refresh_ms = ctx.ui.config.refresh_minutes * 60_000;
+                SetTimer(Some(ctx.host_hwnd), TIMER_REFRESH_ID, refresh_ms, None);
+            }
+            ctx.ui.loading = ctx
+                .worker_tx
+                .send(RefreshJob {
+                    config: ctx.ui.config.clone(),
+                    force,
+                    cache_revisions: ctx.cache_revisions,
+                })
+                .is_ok();
             let _ = InvalidateRect(Some(ctx.flyout_hwnd), None, false);
         }
     });

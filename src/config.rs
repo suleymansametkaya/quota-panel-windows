@@ -95,97 +95,102 @@ pub fn config_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_SUBKEY: windows::core::PCWSTR =
+    windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 #[cfg(windows)]
-const RUN_VALUE_NAME: &str = "StarkQuotaPanel";
+const RUN_VALUE_NAME: windows::core::PCWSTR = windows::core::w!("StarkQuotaPanel");
 
 #[cfg(windows)]
 pub fn is_startup_enabled() -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY};
 
-    let subkey: Vec<u16> = std::ffi::OsStr::new(RUN_SUBKEY)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let val_name: Vec<u16> = std::ffi::OsStr::new(RUN_VALUE_NAME)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let mut size = 0;
     unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
+        RegGetValueW(
             HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
+            RUN_SUBKEY,
+            RUN_VALUE_NAME,
+            RRF_RT_ANY,
+            None,
+            None,
+            Some(&mut size),
         )
-        .is_err()
-        {
-            return false;
-        }
-        let res = RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
-        let _ = RegCloseKey(hkey);
-        res
+        .is_ok()
     }
 }
 
 #[cfg(windows)]
 pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
-    };
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
 
-    let subkey: Vec<u16> = std::ffi::OsStr::new(RUN_SUBKEY)
-        .encode_wide()
-        .chain(Some(0))
+    if !enable {
+        let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE_NAME) };
+        return if result == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            result.ok().map_err(|e| format!("Registry delete failed: {e}"))
+        };
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve current_exe: {e}"))?;
+    let command: Vec<u16> = std::iter::once(u16::from(b'"'))
+        .chain(exe.as_os_str().encode_wide())
+        .chain("\" --startup\0".encode_utf16())
         .collect();
-    let val_name: Vec<u16> = std::ffi::OsStr::new(RUN_VALUE_NAME)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    write_startup_command(&command)
+}
+
+/// Upgrade the legacy quoted executable command while keeping the registered path.
+#[cfg(windows)]
+pub fn sync_startup_command_if_enabled() {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    const QUOTE: u16 = b'"' as u16;
+    let read = |data, size| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            RUN_VALUE_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            data,
+            Some(size),
+        )
+    };
+    let mut size = 0;
+    if read(None, &mut size).is_err() || size == 0 || size > 65_536 || size % 2 != 0 {
+        return;
+    }
+    let mut command = vec![0u16; size as usize / 2];
+    if read(Some(command.as_mut_ptr().cast()), &mut size).is_err() {
+        return;
+    }
+    command.truncate(size as usize / 2);
+    if let [QUOTE, executable @ .., QUOTE, 0] = command.as_slice() {
+        if !executable.is_empty() && !executable.iter().any(|&ch| ch == 0 || ch == QUOTE) {
+            command.pop();
+            command.extend(" --startup\0".encode_utf16());
+            let _ = write_startup_command(&command);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_startup_command(command: &[u16]) -> Result<(), String> {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
 
     unsafe {
-        let mut hkey = HKEY::default();
-        RegOpenKeyExW(
+        RegSetKeyValueW(
             HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
+            RUN_SUBKEY,
+            RUN_VALUE_NAME,
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            size_of_val(command) as u32,
         )
         .ok()
-        .map_err(|e| format!("Registry open failed: {e}"))?;
-
-        let result = if enable {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Cannot resolve current_exe: {e}"))?;
-            let quoted = format!("\"{}\"", exe.display());
-            let data: Vec<u16> = std::ffi::OsStr::new(&quoted)
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let byte_slice = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
-            RegSetValueExW(
-                hkey,
-                PCWSTR(val_name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(byte_slice),
-            )
-            .ok()
-            .map_err(|e| format!("Registry set failed: {e}"))
-        } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
-            Ok(())
-        };
-
-        let _ = RegCloseKey(hkey);
-        result
+        .map_err(|e| format!("Registry set failed: {e}"))
     }
 }

@@ -467,42 +467,48 @@ pub fn is_user_idle(_threshold_secs: u64) -> bool {
     false
 }
 
-/// Refreshes all enabled providers in parallel and returns a unified `Snapshot`.
-pub fn collect_snapshot(cfg: &AppConfig, force_refresh: bool) -> Snapshot {
-    let mut providers: Vec<ProviderSnapshot> = Vec::new();
-    std::thread::scope(|s| {
-        let h_codex = if cfg.show_codex {
-            Some(s.spawn(|| codex::fetch(cfg.is_english())))
-        } else {
-            None
-        };
-        let h_claude = if cfg.show_claude {
-            Some(s.spawn(|| claude::fetch(cfg.is_english())))
-        } else {
-            None
-        };
-        let h_agy = if cfg.show_antigravity {
-            Some(s.spawn(|| antigravity::fetch(cfg.is_english(), force_refresh)))
-        } else {
-            None
-        };
+/// Reads existing quota files without discovering or launching provider executables.
+pub fn load_cached_snapshot(cfg: &AppConfig) -> Snapshot {
+    let en = cfg.is_english();
+    let providers = [
+        cfg.show_codex.then(|| codex::load_cached(en)).flatten(),
+        cfg.show_claude.then(|| claude::load_cached(en)).flatten(),
+        cfg.show_antigravity.then(|| antigravity::load_cached(en)).flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Snapshot {
+        updated_at: now_epoch(),
+        providers,
+    }
+}
 
-        if let Some(h) = h_codex {
-            if let Ok(p) = h.join() {
-                providers.push(p);
-            }
-        }
-        if let Some(h) = h_claude {
-            if let Ok(p) = h.join() {
-                providers.push(p);
-            }
-        }
-        if let Some(h) = h_agy {
-            if let Ok(p) = h.join() {
-                providers.push(p);
-            }
-        }
-    });
+/// Refreshes enabled providers in order, using parallel workers for explicit refreshes.
+pub fn collect_snapshot(cfg: &AppConfig, force_refresh: bool) -> Snapshot {
+    type FetchProvider = fn(bool, bool) -> ProviderSnapshot;
+    let providers: [(bool, FetchProvider); 3] = [
+        (cfg.show_codex, |en, _| codex::fetch(en)),
+        (cfg.show_claude, |en, _| claude::fetch(en)),
+        (cfg.show_antigravity, antigravity::fetch),
+    ];
+    let enabled = providers
+        .into_iter()
+        .filter_map(|(show, fetch)| show.then_some(fetch));
+    let en = cfg.is_english();
+    let providers = if force_refresh {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = enabled
+                .map(|fetch| scope.spawn(move || fetch(en, true)))
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().ok())
+                .collect()
+        })
+    } else {
+        enabled.map(|fetch| fetch(en, false)).collect()
+    };
 
     Snapshot {
         updated_at: now_epoch(),

@@ -32,7 +32,8 @@ fn main() {
             let cfg = AppConfig::load();
             println!("{}", antigravity::setup_statusline(cfg.is_english()));
         }
-        Some("--show") => ui::run_tray_app(true),
-        _ => ui::run_tray_app(false),
+        Some("--show") => ui::run_tray_app(true, false),
+        Some("--startup") => ui::run_tray_app(false, true),
+        _ => ui::run_tray_app(false, false),
     }
 }

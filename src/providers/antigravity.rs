@@ -118,6 +118,11 @@ pub fn fetch(en: bool, force_refresh: bool) -> ProviderSnapshot {
     snapshot_from_cache(en, cached, bin_str, last_latency, last_error)
 }
 
+pub fn load_cached(en: bool) -> Option<ProviderSnapshot> {
+    let cached = read_limited_json(&data_dir().join("antigravity.json")).ok();
+    cached_snapshot(en, cached, false)
+}
+
 pub fn fetch_cached(en: bool) -> ProviderSnapshot {
     let cached = read_limited_json(&data_dir().join("antigravity.json")).ok();
     let binary_path = discover_binary().map(|p| p.display().to_string());
@@ -131,33 +136,11 @@ fn snapshot_from_cache(
     last_latency: Option<u64>,
     last_error: Option<String>,
 ) -> ProviderSnapshot {
-    if let Some(c) = cached {
-        if !c.windows.is_empty() {
-            let age = cache_age_seconds(Some(c.updated_at), now_epoch()).unwrap_or(ANTIGRAVITY_FRESH_SECS);
-            let is_fresh = age < ANTIGRAVITY_FRESH_SECS && last_error.is_none();
-            return ProviderSnapshot {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                state: if is_fresh {
-                    ProviderState::Ok
-                } else {
-                    ProviderState::Stale
-                },
-                windows: c.windows,
-                message: if is_fresh {
-                    String::new()
-                } else {
-                    tr_en(en, "Son Antigravity oturumundan", "From the last Antigravity session")
-                        .to_string()
-                },
-                updated_at: Some(c.updated_at),
-                reset_credits: None,
-                plan_type: None,
-                last_latency_ms: last_latency,
-                binary_path: bin_str,
-                last_error,
-            };
-        }
+    if let Some(mut snapshot) = cached_snapshot(en, cached, last_error.is_some()) {
+        snapshot.last_latency_ms = last_latency;
+        snapshot.binary_path = bin_str;
+        snapshot.last_error = last_error;
+        return snapshot;
     }
 
     let state = if bin_str.is_none() {
@@ -194,6 +177,36 @@ fn snapshot_from_cache(
         binary_path: bin_str,
         last_error,
     }
+}
+
+fn cached_snapshot(
+    en: bool,
+    cached: Option<AntigravityCache>,
+    refresh_failed: bool,
+) -> Option<ProviderSnapshot> {
+    let cached = cached?;
+    if cached.windows.is_empty() {
+        return None;
+    }
+    let age = cache_age_seconds(Some(cached.updated_at), now_epoch()).unwrap_or(ANTIGRAVITY_FRESH_SECS);
+    let is_fresh = age < ANTIGRAVITY_FRESH_SECS && !refresh_failed;
+    Some(ProviderSnapshot {
+        id: "antigravity".to_string(),
+        name: "Antigravity".to_string(),
+        state: if is_fresh { ProviderState::Ok } else { ProviderState::Stale },
+        windows: cached.windows,
+        message: if is_fresh {
+            String::new()
+        } else {
+            tr_en(en, "Son Antigravity oturumundan", "From the last Antigravity session").to_string()
+        },
+        updated_at: Some(cached.updated_at),
+        reset_credits: None,
+        plan_type: None,
+        last_latency_ms: None,
+        binary_path: None,
+        last_error: None,
+    })
 }
 
 /// Parses `agy -p /usage --output-format json` output:

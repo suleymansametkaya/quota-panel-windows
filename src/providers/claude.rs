@@ -51,38 +51,9 @@ pub fn discover_binary() -> Option<PathBuf> {
 pub fn fetch(en: bool) -> ProviderSnapshot {
     let binary = discover_binary();
     let bin_str = binary.as_ref().map(|p| p.display().to_string());
-    let cache_path = data_dir().join("claude.json");
-    let now = now_epoch();
-
-    if let Ok(cached) = read_limited_json::<ClaudeCache>(&cache_path) {
-        let windows = windows_from_claude(&cached.rate_limits);
-        if let Some(age) = cache_age_seconds(Some(cached.updated_at), now) {
-            if !windows.is_empty() && age < CLAUDE_MAX_CACHE_SECS {
-                let is_fresh = age < CLAUDE_FRESH_SECS;
-                return ProviderSnapshot {
-                    id: "claude".to_string(),
-                    name: if en { "Claude Code" } else { "Claude" }.to_string(),
-                    state: if is_fresh {
-                        ProviderState::Ok
-                    } else {
-                        ProviderState::Stale
-                    },
-                    windows,
-                    message: if is_fresh {
-                        String::new()
-                    } else {
-                        tr_en(en, "Son Claude oturumundan", "From the last Claude session")
-                            .to_string()
-                    },
-                    updated_at: Some(cached.updated_at),
-                    reset_credits: None,
-                    plan_type: None,
-                    last_latency_ms: None,
-                    binary_path: bin_str,
-                    last_error: None,
-                };
-            }
-        }
+    if let Some(mut snapshot) = load_cached(en) {
+        snapshot.binary_path = bin_str;
+        return snapshot;
     }
 
     let state = if binary.is_none() {
@@ -116,6 +87,34 @@ pub fn fetch(en: bool) -> ProviderSnapshot {
         binary_path: bin_str,
         last_error: None,
     }
+}
+
+pub fn load_cached(en: bool) -> Option<ProviderSnapshot> {
+    let cached: ClaudeCache = read_limited_json(&data_dir().join("claude.json")).ok()?;
+    let age = cache_age_seconds(Some(cached.updated_at), now_epoch())?;
+    let windows = windows_from_claude(&cached.rate_limits);
+    if windows.is_empty() || age >= CLAUDE_MAX_CACHE_SECS {
+        return None;
+    }
+
+    let is_fresh = age < CLAUDE_FRESH_SECS;
+    Some(ProviderSnapshot {
+        id: "claude".to_string(),
+        name: if en { "Claude Code" } else { "Claude" }.to_string(),
+        state: if is_fresh { ProviderState::Ok } else { ProviderState::Stale },
+        windows,
+        message: if is_fresh {
+            String::new()
+        } else {
+            tr_en(en, "Son Claude oturumundan", "From the last Claude session").to_string()
+        },
+        updated_at: Some(cached.updated_at),
+        reset_credits: None,
+        plan_type: None,
+        last_latency_ms: None,
+        binary_path: None,
+        last_error: None,
+    })
 }
 
 pub fn windows_from_claude(rate_limits: &Value) -> Vec<QuotaWindow> {

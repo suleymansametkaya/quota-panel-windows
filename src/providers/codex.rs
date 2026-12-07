@@ -90,6 +90,11 @@ fn discover_codex_appx() -> Option<PathBuf> {
     None
 }
 
+pub fn load_cached(en: bool) -> Option<ProviderSnapshot> {
+    let cached = read_limited_json(&data_dir().join("codex.json")).ok();
+    stale_snapshot(en, cached, now_epoch())
+}
+
 pub fn fetch(en: bool) -> ProviderSnapshot {
     let cache_path = data_dir().join("codex.json");
     let cached: Option<ProviderSnapshot> = read_limited_json(&cache_path).ok();
@@ -161,17 +166,11 @@ fn fallback_or_error(
     latency_ms: Option<u64>,
     err: String,
 ) -> ProviderSnapshot {
-    if let Some(mut old) = cached {
-        if let Some(age) = cache_age_seconds(old.updated_at, now) {
-            if age < CODEX_STALE_CACHE_SECS && !old.windows.is_empty() {
-                old.state = ProviderState::Stale;
-                old.message = tr_en(en, "Son alınan veri", "Last known data").to_string();
-                old.last_latency_ms = latency_ms;
-                old.binary_path = bin_str;
-                old.last_error = Some(err);
-                return old;
-            }
-        }
+    if let Some(mut old) = stale_snapshot(en, cached, now) {
+        old.last_latency_ms = latency_ms;
+        old.binary_path = bin_str;
+        old.last_error = Some(err);
+        return old;
     }
 
     ProviderSnapshot {
@@ -187,6 +186,17 @@ fn fallback_or_error(
         binary_path: bin_str,
         last_error: Some(err),
     }
+}
+
+fn stale_snapshot(en: bool, cached: Option<ProviderSnapshot>, now: i64) -> Option<ProviderSnapshot> {
+    let mut cached = cached?;
+    let age = cache_age_seconds(cached.updated_at, now)?;
+    if age >= CODEX_STALE_CACHE_SECS || cached.windows.is_empty() {
+        return None;
+    }
+    cached.state = ProviderState::Stale;
+    cached.message = tr_en(en, "Son alınan veri", "Last known data").to_string();
+    Some(cached)
 }
 
 fn query_app_server(bin: &Path) -> Result<Value, String> {

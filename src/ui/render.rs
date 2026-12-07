@@ -6,20 +6,21 @@ use crate::i18n::{
     window_label,
 };
 use crate::model::{now_epoch, ProviderSnapshot, Snapshot};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use std::ffi::c_void;
+use windows::core::{s, w, Error, Interface, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, D2DERR_RECREATE_TARGET, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
@@ -28,6 +29,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 pub const FLYOUT_WIDTH: f32 = 372.0;
@@ -53,6 +57,7 @@ const SETTINGS_TOGGLE_COUNT: usize = 8;
 const SETTINGS_CYCLE_COUNT: usize = 4;
 const DIAGNOSTIC_PROVIDER: f32 = 57.0;
 const DIAGNOSTIC_SYSTEM: f32 = 39.0;
+const FLYOUT_CORNER_RADIUS: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -105,13 +110,13 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn new(config: AppConfig, dark_mode: bool) -> Self {
+    pub fn new(config: AppConfig, snapshot: Snapshot) -> Self {
         Self {
             view: ViewMode::Main,
-            snapshot: Snapshot::default(),
+            snapshot,
             config,
             loading: true,
-            dark_mode,
+            dark_mode: true,
             scroll_y: 0.0,
             content_height: 300.0,
             viewport_height: 300.0,
@@ -124,6 +129,8 @@ impl UiState {
 }
 
 struct Theme {
+    backdrop: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
     hover: D2D1_COLOR_F,
     divider: D2D1_COLOR_F,
     text: D2D1_COLOR_F,
@@ -146,6 +153,8 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 fn theme(dark: bool) -> Theme {
     if dark {
         Theme {
+            backdrop: rgba(24, 24, 24, 0.52),
+            border: rgba(255, 255, 255, 0.08),
             hover: rgba(255, 255, 255, 0.10),
             divider: rgba(255, 255, 255, 0.12),
             text: rgba(248, 248, 248, 1.0),
@@ -157,6 +166,8 @@ fn theme(dark: bool) -> Theme {
         }
     } else {
         Theme {
+            backdrop: rgba(246, 246, 246, 0.62),
+            border: rgba(0, 0, 0, 0.08),
             hover: rgba(0, 0, 0, 0.08),
             divider: rgba(0, 0, 0, 0.10),
             text: rgba(29, 29, 29, 1.0),
@@ -170,6 +181,7 @@ fn theme(dark: bool) -> Theme {
 }
 
 struct FrameBrushes {
+    border: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
     divider: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
@@ -184,9 +196,10 @@ struct FrameBrushes {
 }
 
 impl FrameBrushes {
-    unsafe fn new(rt: &ID2D1HwndRenderTarget, th: Theme) -> windows::core::Result<Self> {
+    unsafe fn new(rt: &ID2D1HwndRenderTarget, th: &Theme) -> windows::core::Result<Self> {
         let solid = |color| rt.CreateSolidColorBrush(color, None);
         Ok(Self {
+            border: solid(&th.border)?,
             hover: solid(&th.hover)?,
             divider: solid(&th.divider)?,
             text: solid(&th.text)?,
@@ -207,6 +220,51 @@ struct TargetResources {
     pixel_size: D2D_SIZE_U,
 }
 
+struct GraphicsModule(HMODULE);
+
+impl GraphicsModule {
+    fn load(name: PCWSTR) -> windows::core::Result<Self> {
+        unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).map(Self) }
+    }
+
+    unsafe fn create_d2d_factory(&self) -> windows::core::Result<ID2D1Factory> {
+        let address = GetProcAddress(self.0, s!("D2D1CreateFactory")).ok_or_else(Error::from_thread)?;
+        let create: unsafe extern "system" fn(
+            D2D1_FACTORY_TYPE,
+            *const GUID,
+            *const D2D1_FACTORY_OPTIONS,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(address);
+        let mut factory = std::ptr::null_mut();
+        create(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            &ID2D1Factory::IID,
+            std::ptr::null(),
+            &mut factory,
+        )
+        .ok()?;
+        Ok(ID2D1Factory::from_raw(factory))
+    }
+
+    unsafe fn create_dwrite_factory(&self) -> windows::core::Result<IDWriteFactory> {
+        let address = GetProcAddress(self.0, s!("DWriteCreateFactory")).ok_or_else(Error::from_thread)?;
+        let create: unsafe extern "system" fn(
+            DWRITE_FACTORY_TYPE,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(address);
+        let mut factory = std::ptr::null_mut();
+        create(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut factory).ok()?;
+        Ok(IDWriteFactory::from_raw(factory))
+    }
+}
+
+impl Drop for GraphicsModule {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
 pub struct Renderer {
     d2d_factory: ID2D1Factory,
     target: Option<TargetResources>,
@@ -219,14 +277,19 @@ pub struct Renderer {
     fmt_countdown: IDWriteTextFormat,
     fmt_button: IDWriteTextFormat,
     fmt_icons: IDWriteTextFormat,
+    // Fields drop in order, so the modules outlive all COM interfaces above.
+    _d2d_module: GraphicsModule,
+    _dwrite_module: GraphicsModule,
 }
 
 impl Renderer {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
-            let d2d_factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            // Static imports would make the Windows loader load both DLLs at startup.
+            let d2d_module = GraphicsModule::load(w!("d2d1.dll"))?;
+            let dwrite_module = GraphicsModule::load(w!("dwrite.dll"))?;
+            let d2d_factory = d2d_module.create_d2d_factory()?;
+            let dwrite_factory = dwrite_module.create_dwrite_factory()?;
             let text = |size, weight, align| {
                 make_format(&dwrite_factory, w!("Segoe UI"), size, weight, align)
             };
@@ -287,6 +350,8 @@ impl Renderer {
                 fmt_countdown,
                 fmt_button,
                 fmt_icons,
+                _d2d_module: d2d_module,
+                _dwrite_module: dwrite_module,
             })
         }
     }
@@ -376,16 +441,17 @@ impl Renderer {
                     width: rc.right as u32,
                     height: rc.bottom as u32,
                 };
-                let width = size.width as f32 * 96.0 / dpi;
-                ui.viewport_height = size.height as f32 * 96.0 / dpi;
+                let pixel = 96.0 / dpi;
+                let width = size.width as f32 * pixel;
+                ui.viewport_height = size.height as f32 * pixel;
                 ui.scroll_y = ui
                     .scroll_y
                     .min((ui.content_height - ui.viewport_height).max(0.0));
 
                 for _ in 0..2 {
-                    let result = self
-                        .ensure_target(hwnd, size, dpi)
-                        .and_then(|()| self.draw_frame(self.target.as_ref().unwrap(), ui, width));
+                    let result = self.ensure_target(hwnd, size, dpi).and_then(|()| {
+                        self.draw_frame(self.target.as_ref().unwrap(), ui, width, pixel)
+                    });
                     if result.is_ok() {
                         break;
                     }
@@ -405,13 +471,16 @@ impl Renderer {
         target: &TargetResources,
         ui: &mut UiState,
         width: f32,
+        pixel: f32,
     ) -> windows::core::Result<()> {
         let rt = &target.rt;
         ui.hit_regions.clear();
         unsafe {
-            let b = FrameBrushes::new(rt, theme(ui.dark_mode))?;
+            let theme = theme(ui.dark_mode);
+            let b = FrameBrushes::new(rt, &theme)?;
             rt.BeginDraw();
-            rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+            // Clear takes straight RGBA and premultiplies it for the target.
+            rt.Clear(Some(&theme.backdrop));
             self.draw_header(rt, ui, width, &b);
 
             let first_body_hit = ui.hit_regions.len();
@@ -434,6 +503,16 @@ impl Renderer {
                     hit.rect.top = hit.rect.top.max(HEADER_BOTTOM);
                     hit.rect.bottom = hit.rect.bottom.min(viewport);
                 }
+            }
+            if width > pixel && viewport > pixel {
+                let inset = pixel * 0.5;
+                let radius = FLYOUT_CORNER_RADIUS - inset;
+                let border = D2D1_ROUNDED_RECT {
+                    rect: rect(inset, inset, width - inset, viewport - inset),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                rt.DrawRoundedRectangle(&border, &b.border, pixel, None);
             }
             rt.EndDraw(None, None)
         }
@@ -1075,8 +1154,7 @@ mod tests {
     #[test]
     fn quota_columns_fit_long_turkish_and_english_labels() {
         let renderer = Renderer::new().unwrap();
-        let factory: IDWriteFactory =
-            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let factory = unsafe { renderer._dwrite_module.create_dwrite_factory().unwrap() };
         let quota_width = FLYOUT_WIDTH - 2.0 * PAD - PERCENT_WIDTH - COLUMN_GAP;
         let reset_width = FLYOUT_WIDTH - 2.0 * PAD - COUNTDOWN_WIDTH - COLUMN_GAP;
         let now = 1_700_000_000;
