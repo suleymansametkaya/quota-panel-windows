@@ -80,7 +80,7 @@ pub fn fetch(en: bool, force_refresh: bool) -> ProviderSnapshot {
             );
             match run_bounded_command(
                 bin_path,
-                &["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"],
+                &["usage", "--output-format", "json"],
                 ANTIGRAVITY_TIMEOUT,
             ) {
                 Ok((code, stdout, elapsed_ms)) => {
@@ -209,7 +209,7 @@ fn cached_snapshot(
     })
 }
 
-/// Parses `agy -p /usage --output-format json` output:
+/// Parses `agy usage --output-format json` output:
 /// prefers structured `command.data.groups[].buckets[]`, falls back to TSV `response`.
 pub fn parse_usage_response(result: &Value) -> Vec<QuotaWindow> {
     let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("");

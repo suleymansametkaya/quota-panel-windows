@@ -21,7 +21,7 @@ A lightweight, zero-dependency native Rust Windows 10/11 system tray monitor for
 
 - **Tam yerel (native) Rust:** Win32 + Direct2D + DirectWrite ile yazılmıştır; Electron, WebView2 veya Python çalışma zamanı gerektirmez.
 - **Çok düşük kaynak tüketimi:** Tek taşınabilir `~465 KB` `.exe` dosyasıdır. Başlangıçta (`--startup`) Direct2D/DirectWrite DLL'lerini bile yüklemeden önbellekten anında açılır (~1.6 MB private bellek, ~9 MB çalışma kümesi); kullanıcı 10 dakikadan uzun süre boştayken arka plan sorgularını otomatik durdurur.
-- **Windows 11 uyumlu sade tasarım:** Arka plana uyum sağlayan yerel Windows 11 Acrylic buzlu cam yüzeyi, koyu/açık tema otomatik algılama, yüksek DPI desteği ve konsol penceresi açmadan (`CREATE_NO_WINDOW` + `SW_HIDE` + Job Object) sessiz arka plan sorgusu.
+- **Windows 11 uyumlu sade tasarım:** Arka plana uyum sağlayan yerel Windows 11 Acrylic buzlu cam yüzeyi, koyu/açık tema otomatik algılama, yüksek DPI desteği ve konsol penceresi açmadan (`CREATE_NEW_CONSOLE` + `SW_HIDE` + Job Object) sessiz arka plan sorgusu.
 
 ### Görev çubuğu halkası
 
@@ -78,7 +78,7 @@ quota-panel.exe setup-agy       # Antigravity CLI statusLine bağlantısını ku
 | --- | --- |
 | **Codex** | Codex CLI ile oturum açın. Uygulama `codex.exe`'yi (`CODEX_BIN`, `PATH`, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`, `npm` veya Appx üzerinden) otomatik bulur ve yerel `app-server` üzerinden limitleri okur. |
 | **Claude Code** | Ayarlar'dan **Claude Bağla** düğmesine basın (veya `quota-panel.exe setup-claude`). Mevcut bir özel durum satırı varsa üzerine yazmaz; ilk API yanıtından sonra yerel önbellek otomatik güncellenir. |
-| **Antigravity CLI** | `agy.exe` ile oturum açın (`AGY_BIN`, `PATH` veya `%USERPROFILE%\.gemini\bin\agy.exe`). Uygulama salt okunur `/usage` JSON yanıtını en fazla dakikada bir okur; isteğe bağlı olarak **Antigravity Bağla** (`setup-agy`) ile durum satırı aktarımı da kurulabilir. |
+| **Antigravity CLI** | `agy.exe` ile oturum açın (`AGY_BIN`, `PATH` veya `%USERPROFILE%\.gemini\bin\agy.exe`). Uygulama salt okunur `agy usage --output-format json` JSON yanıtını en fazla dakikada bir okur; isteğe bağlı olarak **Antigravity Bağla** (`setup-agy`) ile durum satırı aktarımı da kurulabilir. |
 
 ### Gizlilik ve güvenlik
 
@@ -98,7 +98,7 @@ quota-panel.exe setup-agy       # Antigravity CLI statusLine bağlantısını ku
 
 - **Pure native Rust:** Built directly on Win32, Direct2D, and DirectWrite — no Electron, no WebView2, and no Python runtime.
 - **Minimal resource footprint:** Single portable `~465 KB` `.exe`. In startup mode (`--startup`), it renders the tray ring immediately from local cache without even loading `d2d1.dll`/`dwrite.dll` (~1.6 MB private memory, ~9 MB working set) and automatically pauses background polling when the user is idle for more than 10 minutes.
-- **Native Windows 11 feel:** Adaptive Windows 11 translucent Acrylic backdrop, automatic dark/light theme detection, per-monitor high-DPI support, and silent child execution (`CREATE_NO_WINDOW` + `SW_HIDE` + Job Object cleanup) with zero console flashes.
+- **Native Windows 11 feel:** Adaptive Windows 11 translucent Acrylic backdrop, automatic dark/light theme detection, per-monitor high-DPI support, and silent child execution (`CREATE_NEW_CONSOLE` + `SW_HIDE` + Job Object cleanup) with zero console flashes.
 
 ### System tray ring
 
@@ -155,7 +155,7 @@ quota-panel.exe setup-agy       # Configure Antigravity CLI statusLine capture
 | --- | --- |
 | **Codex** | Sign in with the Codex CLI. The app discovers `codex.exe` automatically (`CODEX_BIN`, `PATH`, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`, `npm`, or Appx) and reads limits from its local `app-server`. |
 | **Claude Code** | Click **Connect Claude** in Settings (or run `quota-panel.exe setup-claude`). Existing custom status lines are never overwritten; quota appears after the first API response in a Claude Code session. |
-| **Antigravity CLI** | Sign in with `agy.exe` (`AGY_BIN`, `PATH`, or `%USERPROFILE%\.gemini\bin\agy.exe`). The app reads the read-only `/usage` JSON response at most once per minute; **Connect AGY** (`setup-agy`) is also available for status-line capture. |
+| **Antigravity CLI** | Sign in with `agy.exe` (`AGY_BIN`, `PATH`, or `%USERPROFILE%\.gemini\bin\agy.exe`). The app reads the read-only `agy usage --output-format json` JSON response at most once per minute; **Connect AGY** (`setup-agy`) is also available for status-line capture. |
 
 ### Privacy & security
 
