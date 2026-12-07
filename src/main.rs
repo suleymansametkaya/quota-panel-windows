@@ -12,6 +12,9 @@ use config::AppConfig;
 use providers::{antigravity, claude, collect_snapshot};
 
 fn main() {
+    // Background quota reads must not start Antigravity's separate update process.
+    std::env::set_var("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("probe") => {
