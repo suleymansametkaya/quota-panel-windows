@@ -54,13 +54,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HC_ACTION, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA,
-    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 
@@ -195,23 +195,7 @@ pub fn run_tray_app(show: bool) {
 
         let config = AppConfig::load();
         let dark_mode = is_dark_theme();
-        set_flyout_dark_mode(flyout_hwnd, dark_mode);
-        let _ = DwmSetWindowAttribute(
-            flyout_hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
-            std::mem::size_of_val(&DWMWCP_ROUND) as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            flyout_hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            std::ptr::from_ref(&DWMSBT_TRANSIENTWINDOW).cast(),
-            std::mem::size_of_val(&DWMSBT_TRANSIENTWINDOW) as u32,
-        );
-        let _ = DwmExtendFrameIntoClientArea(
-            flyout_hwnd,
-            &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 },
-        );
+        apply_flyout_backdrop(flyout_hwnd, dark_mode);
 
         let renderer = Renderer::new().expect("Direct2D initialization failed");
         let (job_tx, job_rx) = mpsc::channel::<RefreshJob>();
@@ -369,7 +353,7 @@ unsafe extern "system" fn host_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             update_tray_visuals();
             let _ = PostMessageW(Some(hwnd), WM_REPOSITION_FLYOUT, WPARAM(0), LPARAM(0));
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -377,18 +361,13 @@ unsafe extern "system" fn host_wnd_proc(
         WM_REPOSITION_FLYOUT => {
             if let Some(flyout) = visible_flyout() {
                 let dark_mode = is_dark_theme();
-                let changed = CTX.with(|cell| {
-                    let mut ctx = cell.borrow_mut();
-                    let Some(ctx) = ctx.as_mut() else { return false };
-                    let changed = ctx.ui.dark_mode != dark_mode;
-                    ctx.ui.dark_mode = dark_mode;
-                    changed
+                CTX.with(|cell| {
+                    if let Some(ctx) = cell.borrow_mut().as_mut() {
+                        ctx.ui.dark_mode = dark_mode;
+                    }
                 });
-                if changed {
-                    set_flyout_dark_mode(flyout, dark_mode);
-                }
                 position_and_resize_flyout();
-                let _ = InvalidateRect(Some(flyout), None, false);
+                refresh_visible_flyout_backdrop(flyout, dark_mode);
             }
             LRESULT(0)
         }
@@ -775,7 +754,7 @@ unsafe fn toggle_flyout() {
     }
 }
 
-unsafe fn set_flyout_dark_mode(hwnd: HWND, dark_mode: bool) {
+unsafe fn apply_flyout_backdrop(hwnd: HWND, dark_mode: bool) {
     let dark_val = i32::from(dark_mode);
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -783,6 +762,43 @@ unsafe fn set_flyout_dark_mode(hwnd: HWND, dark_mode: bool) {
         std::ptr::from_ref(&dark_val).cast(),
         std::mem::size_of_val(&dark_val) as u32,
     );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+        std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        std::ptr::from_ref(&DWMSBT_TRANSIENTWINDOW).cast(),
+        std::mem::size_of_val(&DWMSBT_TRANSIENTWINDOW) as u32,
+    );
+    let _ = DwmExtendFrameIntoClientArea(
+        hwnd,
+        &MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        },
+    );
+}
+
+unsafe fn refresh_visible_flyout_backdrop(hwnd: HWND, dark_mode: bool) {
+    apply_flyout_backdrop(hwnd, dark_mode);
+    // DWM needs a frame change once the popup is visible to compose the backdrop.
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = UpdateWindow(hwnd);
 }
 
 unsafe fn show_flyout(view: Option<ViewMode>) {
@@ -804,14 +820,11 @@ unsafe fn show_flyout(view: Option<ViewMode>) {
         Some((ctx.host_hwnd, ctx.flyout_hwnd))
     });
     let Some((host, flyout)) = windows else { return };
-    set_flyout_dark_mode(flyout, dark_mode);
     position_and_resize_flyout();
     let _ = SetForegroundWindow(host);
     let _ = ShowWindow(flyout, SW_SHOW);
-    let _ = SetWindowPos(flyout, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     let _ = SetForegroundWindow(flyout);
-    let _ = InvalidateRect(Some(flyout), None, false);
-    let _ = UpdateWindow(flyout);
+    refresh_visible_flyout_backdrop(flyout, dark_mode);
     CTX.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().as_mut() {
             ctx.opening = false;

@@ -6,17 +6,13 @@ use crate::model::{
     cache_age_seconds, clamp_used_percent, now_epoch, parse_reset_timestamp, ProviderSnapshot,
     ProviderState, QuotaWindow,
 };
-use crate::providers::{build_command_for_path, find_binary, CREATE_NO_WINDOW};
+use crate::providers::{find_binary, run_bounded_command, spawn_hidden, windows_system_directory};
 use crate::quota_io::{atomic_write_json, read_limited_json};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 const CODEX_TIMEOUT: Duration = Duration::from_secs(12);
 const CODEX_MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -62,21 +58,22 @@ pub fn discover_binary() -> Option<PathBuf> {
         .clone()
 }
 
-#[cfg(windows)]
 fn discover_codex_appx() -> Option<PathBuf> {
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args([
+    let powershell = windows_system_directory()
+        .ok()?
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let args = [
         "-NoProfile",
+        "-NonInteractive",
         "-Command",
         "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -ExpandProperty InstallLocation)",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .creation_flags(CREATE_NO_WINDOW);
+    ];
 
-    let out = cmd.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let (code, stdout, _) = run_bounded_command(&powershell, &args, CODEX_TIMEOUT).ok()?;
+    if code != 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&stdout);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -90,11 +87,6 @@ fn discover_codex_appx() -> Option<PathBuf> {
             return Some(exe);
         }
     }
-    None
-}
-
-#[cfg(not(windows))]
-fn discover_codex_appx() -> Option<PathBuf> {
     None
 }
 
@@ -198,26 +190,9 @@ fn fallback_or_error(
 }
 
 fn query_app_server(bin: &Path) -> Result<Value, String> {
-    let mut cmd = build_command_for_path(bin);
-    cmd.arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
+    let (_child, stdin, stdout) = spawn_hidden(bin, &["app-server"], true)
         .map_err(|e| format!("Codex spawn failed: {e}"))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Codex stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Codex stdout unavailable".to_string())?;
+    let mut stdin = stdin.ok_or_else(|| "Codex stdin unavailable".to_string())?;
 
     let init_msg = serde_json::json!({
         "method": "initialize",
@@ -271,7 +246,7 @@ fn query_app_server(bin: &Path) -> Result<Value, String> {
                 if !msg.is_object() {
                     continue;
                 }
-                if msg.get("id").and_then(|v| v.as_i64()) == Some(1) {
+                if !initialized && msg.get("id").and_then(|v| v.as_i64()) == Some(1) {
                     if msg.get("error").is_some() {
                         final_res = Err("Codex initialize error (auth?)".to_string());
                         break;
@@ -312,9 +287,6 @@ fn query_app_server(bin: &Path) -> Result<Value, String> {
         }
     }
 
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
     final_res
 }
 
